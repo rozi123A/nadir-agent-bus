@@ -1,0 +1,184 @@
+name: Nadir Agent Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent_id:
+        description: 'Agent ID (0-based index)'
+        required: true
+        type: string
+      task_type:
+        description: 'Task type: recon, scan, exploit, custom'
+        required: true
+        type: choice
+        options:
+          - 'recon'
+          - 'scan'
+          - 'exploit'
+          - 'custom'
+      target:
+        description: 'Target identifier (repo, URL, etc.)'
+        required: false
+        type: string
+      parent_run_id:
+        description: 'Parent coordinator run ID'
+        required: true
+        type: string
+
+env:
+  AGENT_ID: ${{ github.event.inputs.agent_id }}
+  TASK_TYPE: ${{ github.event.inputs.task_type }}
+  TARGET: ${{ github.event.inputs.target }}
+  PARENT_RUN_ID: ${{ github.event.inputs.parent_run_id }}
+
+jobs:
+  agent:
+    name: Agent ${{ github.event.inputs.agent_id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet requests pyyaml
+
+      - name: Execute agent task
+        id: execute
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import os
+          import json
+          import subprocess
+          import sys
+          
+          agent_id = int(os.getenv('AGENT_ID', '0'))
+          task_type = os.getenv('TASK_TYPE', 'recon')
+          target = os.getenv('TARGET', '')
+          parent_run = os.getenv('PARENT_RUN_ID', '')
+          token = os.getenv('GITHUB_TOKEN', '')
+          
+          print(f"Agent {agent_id} starting task: {task_type}")
+          print(f"Target: {target}")
+          print(f"Parent run: {parent_run}")
+          
+          results = {
+              "agent_id": agent_id,
+              "task_type": task_type,
+              "target": target,
+              "parent_run_id": parent_run,
+              "status": "completed",
+              "findings": [],
+              "metadata": {}
+          }
+          
+          if task_type == 'recon':
+              # GitHub repository reconnaissance
+              if target and '/' in target:
+                  owner, repo = target.split('/', 1)
+                  headers = {'Authorization': f'token {token}', 'Accept': 'application/vnd.github+json'}
+                  
+                  # Get repo info
+                  import requests
+                  r = requests.get(f'https://api.github.com/repos/{owner}/{repo}', headers=headers)
+                  if r.status_code == 200:
+                      data = r.json()
+                      results['findings'].append({
+                          'type': 'repo_info',
+                          'data': {
+                              'name': data['full_name'],
+                              'private': data['private'],
+                              'description': data['description'],
+                              'language': data['language'],
+                              'stars': data['stargazers_count'],
+                              'forks': data['forks_count'],
+                              'open_issues': data['open_issues_count'],
+                              'created_at': data['created_at'],
+                              'updated_at': data['updated_at'],
+                              'default_branch': data['default_branch']
+                          }
+                      })
+                  
+                  # Get workflows
+                  r = requests.get(f'https://api.github.com/repos/{owner}/{repo}/actions/workflows', headers=headers)
+                  if r.status_code == 200:
+                      workflows = r.json().get('workflows', [])
+                      results['findings'].append({
+                          'type': 'workflows',
+                          'count': len(workflows),
+                          'data': [{'name': w['name'], 'path': w['path'], 'state': w['state']} for w in workflows]
+                      })
+                  
+                  # Get secrets (names only)
+                  r = requests.get(f'https://api.github.com/repos/{owner}/{repo}/actions/secrets', headers=headers)
+                  if r.status_code == 200:
+                      secrets = r.json().get('secrets', [])
+                      results['findings'].append({
+                          'type': 'secret_names',
+                          'count': len(secrets),
+                          'data': [s['name'] for s in secrets]
+                      })
+                  
+                  # Get environments
+                  r = requests.get(f'https://api.github.com/repos/{owner}/{repo}/environments', headers=headers)
+                  if r.status_code == 200:
+                      envs = r.json().get('environments', [])
+                      results['findings'].append({
+                          'type': 'environments',
+                          'count': len(envs),
+                          'data': [e['name'] for e in envs]
+                      })
+              
+              # List all accessible repos
+              r = requests.get('https://api.github.com/user/repos?per_page=100', headers=headers)
+              if r.status_code == 200:
+                  repos = r.json()
+                  results['metadata']['accessible_repos'] = len(repos)
+                  results['findings'].append({
+                      'type': 'repo_list',
+                      'count': len(repos),
+                      'data': [{'name': r['full_name'], 'private': r['private']} for r in repos[:20]]
+                  })
+          
+          elif task_type == 'scan':
+              # Security scanning tasks
+              results['findings'].append({
+                  'type': 'scan_placeholder',
+                  'message': f'Scan task for agent {agent_id} - implement custom scanning logic'
+              })
+          
+          elif task_type == 'exploit':
+              # Exploitation tasks (authorized only)
+              results['findings'].append({
+                  'type': 'exploit_placeholder',
+                  'message': f'Exploit task for agent {agent_id} - implement authorized testing only'
+              })
+          
+          else:
+              # Custom task
+              results['findings'].append({
+                  'type': 'custom',
+                  'message': f'Custom task for agent {agent_id}'
+              })
+          
+          # Write results
+          output_file = f'agent-{agent_id}-results.json'
+          with open(output_file, 'w') as f:
+              json.dump(results, f, indent=2)
+          
+          print(f"Agent {agent_id} completed. Results written to {output_file}")
+          print(f"Findings count: {len(results['findings'])}")
+
+      - name: Upload agent results
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ github.event.inputs.agent_id }}-results
+          path: agent-*-results.json
+          retention-days: 30
