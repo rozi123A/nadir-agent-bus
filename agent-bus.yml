@@ -1,0 +1,200 @@
+name: Nadir Agent Bus
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent_count:
+        description: 'Number of agents to spawn'
+        required: true
+        default: '3'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '5'
+          - '10'
+      task_type:
+        description: 'Task type for agents'
+        required: true
+        default: 'recon'
+        type: choice
+        options:
+          - 'recon'
+          - 'scan'
+          - 'exploit'
+          - 'custom'
+      target:
+        description: 'Target (repo, URL, or identifier)'
+        required: false
+        type: string
+  schedule:
+    - cron: '0 2 * * *'
+
+env:
+  AGENT_BUS_VERSION: '1.0.0'
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  coordinator:
+    name: Coordinator
+    runs-on: ubuntu-latest
+    outputs:
+      agent_matrix: ${{ steps.matrix.outputs.matrix }}
+      run_id: ${{ github.run_id }}
+    steps:
+      - name: Generate agent matrix
+        id: matrix
+        run: |
+          COUNT="${{ github.event.inputs.agent_count || '3' }}"
+          TASK="${{ github.event.inputs.task_type || 'recon' }}"
+          TARGET="${{ github.event.inputs.target || '' }}"
+          
+          MATRIX=$(jq -n --argjson count "$COUNT" --arg task "$TASK" --arg target "$TARGET" '
+            {include: [range($count) | {agent_id: ., task: $task, target: $target}]}
+          ')
+          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+          echo "Generated matrix for $COUNT agents with task: $TASK"
+
+      - name: Dispatch agent workers
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const matrix = ${{ steps.matrix.outputs.matrix }};
+            const runId = ${{ github.run_id }};
+            
+            for (const agent of matrix.include) {
+              await github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'agent-worker.yml',
+                ref: 'main',
+                inputs: {
+                  agent_id: agent.agent_id.toString(),
+                  task_type: agent.task,
+                  target: agent.target,
+                  parent_run_id: runId.toString()
+                }
+              });
+              console.log(`Dispatched agent ${agent.agent_id} for task ${agent.task}`);
+            }
+
+  aggregator:
+    name: Aggregator
+    needs: coordinator
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Wait for agent completion
+        id: wait
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const runId = ${{ needs.coordinator.outputs.run_id }};
+            const matrix = ${{ needs.coordinator.outputs.agent_matrix }};
+            const expectedAgents = matrix.include.length;
+            
+            let completed = 0;
+            let attempts = 0;
+            const maxAttempts = 60;
+            
+            while (completed < expectedAgents && attempts < maxAttempts) {
+              const { data: runs } = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'agent-worker.yml',
+                per_page: 100
+              });
+              
+              const childRuns = runs.workflow_runs.filter(r => 
+                r.run_number > 0 && 
+                r.head_sha === context.sha &&
+                r.event === 'workflow_dispatch'
+              );
+              
+              completed = childRuns.filter(r => r.conclusion !== null).length;
+              console.log(`Agents completed: ${completed}/${expectedAgents}`);
+              
+              if (completed < expectedAgents) {
+                await new Promise(r => setTimeout(r, 10000));
+                attempts++;
+              }
+            }
+            
+            if (completed < expectedAgents) {
+              console.log('Timeout waiting for agents');
+              process.exit(1);
+            }
+            
+            const allArtifacts = [];
+            for (const run of childRuns) {
+              const { data: artifacts } = await github.rest.actions.listWorkflowRunArtifacts({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                run_id: run.id
+              });
+              allArtifacts.push(...artifacts.artifacts);
+            }
+            
+            console.log(`Total artifacts collected: ${allArtifacts.length}`);
+            return allArtifacts
+
+      - name: Download and merge results
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const artifacts = ${{ steps.wait.outputs.result }};
+            const fs = require('fs');
+            
+            const mergedResults = {
+              run_id: ${{ github.run_id }},
+              timestamp: new Date().toISOString(),
+              agents: []
+            };
+            
+            for (const artifact of artifacts) {
+              mergedResults.agents.push({
+                name: artifact.name,
+                size: artifact.size_in_bytes,
+                created_at: artifact.created_at
+              });
+            }
+            
+            fs.writeFileSync('merged-results.json', JSON.stringify(mergedResults, null, 2));
+            console.log('Merged results written');
+
+      - name: Upload merged results
+        uses: actions/upload-artifact@v4
+        with:
+          name: nadir-bus-results-${{ github.run_id }}
+          path: merged-results.json
+          retention-days: 30
+
+      - name: Create summary
+        run: |
+          echo "## Nadir Bus Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "**Run ID:** ${{ github.run_id }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Agents Spawned:** ${{ fromJson(needs.coordinator.outputs.agent_matrix).include.length }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Task Type:** ${{ github.event.inputs.task_type || 'recon' }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** Completed" >> $GITHUB_STEP_SUMMARY
+
+  notify:
+    name: Notification
+    needs: [coordinator, aggregator]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Send completion webhook
+        if: env.WEBHOOK_URL != ''
+        run: |
+          curl -X POST "${{ env.WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "run_id": "${{ github.run_id }}",
+              "repo": "${{ github.repository }}",
+              "status": "${{ job.status }}",
+              "agents": ${{ fromJson(needs.coordinator.outputs.agent_matrix).include.length }},
+              "task": "${{ github.event.inputs.task_type || 'recon' }}"
+            }'
+        env:
+          WEBHOOK_URL: ${{ secrets.AGENT_BUS_WEBHOOK }}
